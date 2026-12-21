@@ -22,6 +22,9 @@ async def search_across(
     stores: dict[str, ChromaVectorStore],
     query: str,
     collection_k: dict[str, int],
+    *,
+    where: dict | None = None,
+    min_score: float | None = None,
 ) -> dict[str, list[Chunk]]:
     """Ищет query параллельно в нескольких коллекциях.
 
@@ -30,6 +33,11 @@ async def search_across(
     выбор И набора коллекций (ключи словаря), И числа чанков на каждую
     (значения) в одном месте: коллекция, не упомянутая в collection_k,
     не участвует в поиске вообще, даже если store для неё есть в stores.
+
+    where и min_score передаются в search() каждой из выбранных коллекций
+    как есть (один фильтр и один порог на все); по смыслу см.
+    ChromaVectorStore.search(). Коллекция, где под фильтр или порог ничего
+    не подошло, остаётся в результате с пустым списком.
 
     Каждый Chunk уже несёт "collection" в metadata (проставляется при
     ingest — см. ChromaVectorStore._add_chunks) — это позволяет опознать
@@ -47,7 +55,7 @@ async def search_across(
         )
 
     async def _search_one(name: str, k: int) -> tuple[str, list[Chunk]]:
-        chunks = await stores[name].search(query, k=k)
+        chunks = await stores[name].search(query, k=k, where=where, min_score=min_score)
         return name, chunks
 
     tasks = [_search_one(name, k) for name, k in collection_k.items()]
