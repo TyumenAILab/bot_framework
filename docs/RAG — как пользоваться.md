@@ -109,6 +109,8 @@ chunks = await store.search("denying your own freedom", k=3)
 
 Один вызов `similarity_search()` внутри, результат — `list[Chunk]`.
 
+Эмбеддинг запроса и обращение к Chroma выполняются в отдельном потоке (`asyncio.to_thread`), поэтому поиск не блокирует цикл событий бота, а `search_across()` ищет по коллекциям действительно параллельно. Ограничить время ожидания можно в конструкторе: `ChromaVectorStore(..., search_timeout=5.0)` — при превышении `search()` поднимает `TimeoutError`. Нюанс: уже запущенный поток прервать нельзя, он дорабатывает в фоне, а его результат отбрасывается. По умолчанию таймаута нет.
+
 ---
 
 ## Шаг 3 — поиск в несколько коллекций одновременно
@@ -174,7 +176,7 @@ Chunk(
 ## Что реально идёт в промпт модели
 
 ```python
-from botkit.rag.chroma_store import format_citation
+from botkit.rag.base import format_citation  # старый путь botkit.rag.chroma_store тоже работает
 
 prompt = f"{format_citation(chunk)}\n{chunk.text}"
 # "Source: beauvoir.pdf\nBad faith means denying one's own freedom and transcendence."

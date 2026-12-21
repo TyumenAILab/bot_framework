@@ -60,5 +60,15 @@ class VectorStore(Protocol):
 
 
 def format_citation(chunk: Chunk) -> str:
-    """Единый формат 'Source: ... page: ...'."""
-    ...
+    """Единый формат 'Source: ..., page: ..., chapter: ...'.
+
+    page и chapter добавляются, только если они есть у чанка. Функция
+    живёт здесь, а не в chroma_store, чтобы её можно было использовать без
+    установленной ChromaDB; из botkit.rag.chroma_store она по-прежнему
+    импортируется."""
+    parts = [f"Source: {chunk.source}"]
+    if chunk.page is not None:
+        parts.append(f"page: {chunk.page}")
+    if "chapter" in chunk.metadata:
+        parts.append(f"chapter: {chunk.metadata['chapter']}")
+    return ", ".join(parts)

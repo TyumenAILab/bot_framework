@@ -154,3 +154,92 @@ async def test_ingest_on_progress_false_disables_default_tqdm(tmp_path, capsys):
 
     captured = capsys.readouterr()
     assert "docs.csv" not in captured.err
+
+
+@pytest.mark.asyncio
+async def test_search_does_not_block_event_loop(tmp_path):
+    # Пока идёт (искусственно медленный) поиск, цикл событий должен
+    # продолжать работать: фоновая корутина тикает каждые 10 мс.
+    import asyncio
+    import time
+
+    store = ChromaVectorStore(
+        embedder_config=EMBEDDER, persist_path=str(tmp_path / "db"), collection="test_collection"
+    )
+    await store.ingest(_make_csv(tmp_path))
+
+    real = store._store.similarity_search
+
+    def slow_search(*args, **kwargs):
+        time.sleep(0.5)
+        return real(*args, **kwargs)
+
+    store._store.similarity_search = slow_search
+
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    results = await store.search("monopoly on force", k=1)
+    task.cancel()
+
+    assert len(results) == 1
+    assert ticks >= 20  # при блокирующем поиске было бы 0-1
+
+
+@pytest.mark.asyncio
+async def test_search_timeout_raises(tmp_path):
+    import time
+
+    store = ChromaVectorStore(
+        embedder_config=EMBEDDER,
+        persist_path=str(tmp_path / "db"),
+        collection="test_collection",
+        search_timeout=0.1,
+    )
+    await store.ingest(_make_csv(tmp_path))
+
+    real = store._store.similarity_search
+
+    def slow_search(*args, **kwargs):
+        time.sleep(0.5)
+        return real(*args, **kwargs)
+
+    store._store.similarity_search = slow_search
+
+    with pytest.raises(TimeoutError):
+        await store.search("monopoly on force", k=1)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_searches_on_one_store(tmp_path):
+    import asyncio
+
+    store = ChromaVectorStore(
+        embedder_config=EMBEDDER, persist_path=str(tmp_path / "db"), collection="test_collection"
+    )
+    await store.ingest(_make_csv(tmp_path))
+
+    queries = ["who has a monopoly on force", "denying one's own freedom"] * 5
+    results = await asyncio.gather(*(store.search(q, k=1) for q in queries))
+
+    for q, res in zip(queries, results):
+        expected = "weber.pdf" if "monopoly" in q else "beauvoir.pdf"
+        assert res[0].source == expected
+
+
+def test_format_citation():
+    from botkit.rag.base import Chunk, format_citation
+    from botkit.rag.chroma_store import format_citation as reexported
+
+    assert reexported is format_citation
+    assert format_citation(Chunk("t", "a.pdf", None, 0, {})) == "Source: a.pdf"
+    assert (
+        format_citation(Chunk("t", "a.pdf", 3, 0, {"chapter": "II"}))
+        == "Source: a.pdf, page: 3, chapter: II"
+    )

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 from typing import Literal
@@ -15,6 +16,7 @@ from typing import Literal
 import chromadb
 
 from botkit.rag.base import Chunk, IngestReport, OnProgress
+from botkit.rag.base import format_citation  # noqa: F401 — реэкспорт, старый путь импорта
 from botkit.rag.embeddings import Embedder, EmbedderConfig, load_embedder
 from botkit.rag.ingest import ingest_csv, ingest_docx, ingest_pdf
 
@@ -68,11 +70,16 @@ class ChromaVectorStore:
         embedder_config: EmbedderConfig,
         persist_path: str,
         collection: str,
+        search_timeout: float | None = None,
     ) -> None:
+        """search_timeout — сколько секунд ждать результат search();
+        None (по умолчанию) — без ограничения. См. search() про то, что
+        происходит с потоком поиска при срабатывании таймаута."""
         self.embedder_config = embedder_config
         self.embedder: Embedder = load_embedder(embedder_config)
         self.persist_path = persist_path
         self.collection_name = collection
+        self.search_timeout = search_timeout
 
         self._client = chromadb.PersistentClient(path=persist_path)
         self._store = self._open_collection()
@@ -191,6 +198,25 @@ class ChromaVectorStore:
                 on_progress(end, total)
 
     async def search(self, query: str, k: int) -> list[Chunk]:
+        """Ищет k ближайших чанков.
+
+        Эмбеддинг запроса и обращение к Chroma — синхронные и CPU/IO-тяжёлые
+        вызовы, поэтому выполняются в отдельном потоке (asyncio.to_thread):
+        пока один пользователь ждёт ответ, цикл событий бота продолжает
+        обслуживать остальных, а search_across() реально ищет по коллекциям
+        параллельно.
+
+        Если задан search_timeout и поиск не уложился, поднимается
+        TimeoutError. Ограничение: asyncio не умеет прерывать уже запущенный
+        поток, поэтому сам поиск в нём дорабатывает до конца в фоне (результат
+        отбрасывается) и до тех пор занимает поток из пула по умолчанию.
+        """
+        search = asyncio.to_thread(self._search_sync, query, k)
+        if self.search_timeout is None:
+            return await search
+        return await asyncio.wait_for(search, timeout=self.search_timeout)
+
+    def _search_sync(self, query: str, k: int) -> list[Chunk]:
         results = self._store.similarity_search(query, k=k)
         return [
             Chunk(
@@ -207,12 +233,3 @@ class ChromaVectorStore:
     # (у одного ChromaVectorStore всегда ровно одна коллекция, см. ingest()
     # выше), а отдельная функция над несколькими уже созданными store:
     # см. botkit.rag.multi_search.search_across().
-
-
-def format_citation(chunk: Chunk) -> str:
-    parts = [f"Source: {chunk.source}"]
-    if chunk.page is not None:
-        parts.append(f"page: {chunk.page}")
-    if "chapter" in chunk.metadata:
-        parts.append(f"chapter: {chunk.metadata['chapter']}")
-    return ", ".join(parts)
