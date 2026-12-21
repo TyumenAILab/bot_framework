@@ -15,7 +15,12 @@ from typing import Literal
 
 import chromadb
 
-from botkit.rag.base import Chunk, IngestReport, OnProgress, format_citation  # noqa: F401 — format_citation реэкспортируется
+from botkit.rag.base import (  # noqa: F401 — format_citation реэкспортируется
+    Chunk,
+    IngestReport,
+    OnProgress,
+    format_citation,
+)
 from botkit.rag.embeddings import Embedder, EmbedderConfig, load_embedder
 from botkit.rag.ingest import ingest_csv, ingest_docx, ingest_pdf
 
