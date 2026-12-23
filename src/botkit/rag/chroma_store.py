@@ -233,8 +233,16 @@ class ChromaVectorStore:
         from langchain_core.documents import Document
 
         ids = [_chunk_id(c) for c in chunks]
+        # chunk_index хранится в метаданных, иначе search() не сможет его
+        # восстановить и вернёт 0 для всех чанков (поле Chunk.chunk_index
+        # существует только в памяти). Значение из поля Chunk перекрывает
+        # одноимённую колонку CSV — так же, как "collection" ниже, — чтобы
+        # оно совпадало с тем, из чего построен id (_chunk_id).
         docs = [
-            Document(page_content=c.text, metadata={**c.metadata, "collection": self.collection_name})
+            Document(
+                page_content=c.text,
+                metadata={**c.metadata, "chunk_index": c.chunk_index, "collection": self.collection_name},
+            )
             for c in chunks
         ]
 

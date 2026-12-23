@@ -388,3 +388,45 @@ async def test_legacy_l2_collection_scores_equal_cosine_similarity(tmp_path):
     }
     for chunk in await store.search(query, k=2):
         assert chunk.score == pytest.approx(max(0.0, expected[chunk.source]), abs=2e-3)
+
+
+@pytest.mark.asyncio
+async def test_chunk_index_survives_ingest_and_search(tmp_path):
+    # Раньше chunk_index не попадал в метаданные Chroma, и search() отдавал 0
+    # для всех чанков.
+    store = await _categorized_store(tmp_path)
+
+    results = await store.search("who has a monopoly on force", k=2)
+
+    by_source = {r.source: r.chunk_index for r in results}
+    assert by_source == {"beauvoir.pdf": 0, "weber.pdf": 1}  # номера строк CSV
+    assert all(r.metadata["chunk_index"] == r.chunk_index for r in results)
+
+
+@pytest.mark.asyncio
+async def test_reingest_after_chunk_index_fix_keeps_ids_and_backfills_metadata(tmp_path):
+    # Коллекции, проиндексированные до исправления, не имеют chunk_index в
+    # метаданных. Повторный ingest того же файла должен дописать его в те же
+    # записи (id не меняются), а не плодить дубликаты.
+    store = await _categorized_store(tmp_path)
+    collection = store._client.get_collection("test_collection")
+    before = collection.get(include=["metadatas", "documents", "embeddings"])
+    # update() у Chroma объединяет метаданные и ключ не удаляет — поэтому
+    # записи удаляются и добавляются заново без chunk_index, как у старых баз.
+    legacy_metadatas = [
+        {k: v for k, v in meta.items() if k != "chunk_index"} for meta in before["metadatas"]
+    ]
+    collection.delete(ids=before["ids"])
+    collection.add(
+        ids=before["ids"],
+        documents=before["documents"],
+        embeddings=before["embeddings"],
+        metadatas=legacy_metadatas,
+    )
+    assert all("chunk_index" not in m for m in collection.get(include=["metadatas"])["metadatas"])
+
+    await store.ingest(_make_categorized_csv(tmp_path), on_progress=False)
+
+    after = collection.get(include=["metadatas"])
+    assert sorted(after["ids"]) == sorted(before["ids"])
+    assert sorted(m["chunk_index"] for m in after["metadatas"]) == [0, 1]
