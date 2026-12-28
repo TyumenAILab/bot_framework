@@ -30,6 +30,8 @@ src/botkit/
 ├── asr/          Голос → текст: интерфейс + провайдеры (Pneuma, Moonshine, свой) — реализован
 ├── tts/          Текст → голос: интерфейс + провайдеры (Yandex, Google, Kokoro, свой) + отправка
                   голосовых в VK/Telegram — реализован; вне нумерации A/B/C
+├── litsearch/    Поиск научной литературы: arXiv / alphaXiv / Emergent Mind / OpenAlex → карточки статей —
+                  реализован; вне нумерации A/B/C
 ├── extraction/   A5  Content Extraction Layer            — реализован
 ├── dialog_policy/ B1 Dialogue Policy Engine   (SC01+SC06) — реализован (engine.py, intent_router.py)
 ├── attempts/     B2  Attempt & Revision Store (SC07)      — реализован (sqlite_store.py, sessions.py)
@@ -112,6 +114,8 @@ from botkit.dialog_policy.base import SupportPolicy
 - [«RAG — как пользоваться.md»](docs/RAG%20—%20как%20пользоваться.md) —
   `botkit.rag`: как вызывать ingest/search, как выглядит финальный `Chunk`
   со всеми метаданными, что идёт в промпт модели.
+- [«Поиск литературы — как пользоваться.md»](docs/Поиск%20литературы%20—%20как%20пользоваться.md) —
+  `botkit.litsearch`: `LitSearch`, ключи, поля `SourceCard` и `evidence_scope`.
 - [«Attempts — как пользоваться.md»](docs/Attempts%20—%20как%20пользоваться.md) —
   `botkit.attempts`: `SQLiteAttemptStore`, `record_revision`, два режима
   подключения `ActiveSessionResolver`.
