@@ -8,13 +8,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 from typing import Literal
 
 import chromadb
 
-from botkit.rag.base import Chunk, IngestReport, OnProgress
+from botkit.rag.base import (  # noqa: F401 — format_citation реэкспортируется
+    Chunk,
+    IngestReport,
+    OnProgress,
+    format_citation,
+)
 from botkit.rag.embeddings import Embedder, EmbedderConfig, load_embedder
 from botkit.rag.ingest import ingest_csv, ingest_docx, ingest_pdf
 
@@ -45,6 +51,49 @@ organizer_bot/app/vk_bot.py:1238-1246 про тихую поломку реле�
 рассинхроне эмбеддера индексации и эмбеддера поиска."""
 
 
+_SUPPORTED_METRICS = ("cosine", "l2", "ip")
+
+
+def _collection_metric(raw_collection) -> str:
+    """Метрика расстояния, с которой коллекция РЕАЛЬНО построена.
+
+    Берётся из конфигурации самой коллекции, а не из того, что мы передали
+    при открытии: у коллекций, созданных без указания метрики (например,
+    у ботов до перехода на botkit), Chroma использует l2, и считать по ним
+    оценку как по cosine значило бы молча получать неверные числа. Старые
+    версии Chroma не отдают configuration — тогда читаем metadata."""
+    metric = None
+    configuration = getattr(raw_collection, "configuration", None)
+    if configuration:
+        for section in ("hnsw", "spann"):
+            part = configuration.get(section) if hasattr(configuration, "get") else None
+            if part and part.get("space"):
+                metric = part["space"]
+                break
+    if metric is None:
+        metric = (raw_collection.metadata or {}).get("hnsw:space")
+    if metric is None:
+        metric = "l2"  # значение по умолчанию в Chroma
+    if metric not in _SUPPORTED_METRICS:
+        raise ValueError(
+            f"Unsupported distance metric {metric!r}, expected one of {_SUPPORTED_METRICS}."
+        )
+    return metric
+
+
+def _distance_to_score(distance: float, metric: str) -> float:
+    """Chroma-расстояние -> близость 0..1, равная косинусной близости.
+
+    cosine: расстояние = 1 - cos. ip: расстояние = 1 - (a·b). l2: Chroma
+    отдаёт КВАДРАТ евклидова расстояния, для единичных векторов он равен
+    2·(1 - cos). Для ip и l2 формулы верны, если эмбеддинги нормированы
+    (bge-m3 и большинство sentence-эмбеддеров так и делают). Так оценки
+    сопоставимы между коллекциями с разной метрикой, а порог min_score
+    означает одно и то же. Результат обрезается до [0, 1]."""
+    similarity = 1.0 - distance / 2.0 if metric == "l2" else 1.0 - distance
+    return max(0.0, min(1.0, similarity))
+
+
 class EmbedderMismatchError(Exception):
     """Коллекция была построена другим эмбеддером — использовать текущий
     означало бы воспроизвести проблему из organizer_bot: поиск с score
@@ -68,14 +117,20 @@ class ChromaVectorStore:
         embedder_config: EmbedderConfig,
         persist_path: str,
         collection: str,
+        search_timeout: float | None = None,
     ) -> None:
+        """search_timeout — сколько секунд ждать результат search();
+        None (по умолчанию) — без ограничения. См. search() про то, что
+        происходит с потоком поиска при срабатывании таймаута."""
         self.embedder_config = embedder_config
         self.embedder: Embedder = load_embedder(embedder_config)
         self.persist_path = persist_path
         self.collection_name = collection
+        self.search_timeout = search_timeout
 
         self._client = chromadb.PersistentClient(path=persist_path)
         self._store = self._open_collection()
+        self.distance_metric = _collection_metric(self._client.get_collection(collection))
 
     def _open_collection(self):
         from langchain_chroma import Chroma
@@ -178,8 +233,16 @@ class ChromaVectorStore:
         from langchain_core.documents import Document
 
         ids = [_chunk_id(c) for c in chunks]
+        # chunk_index хранится в метаданных, иначе search() не сможет его
+        # восстановить и вернёт 0 для всех чанков (поле Chunk.chunk_index
+        # существует только в памяти). Значение из поля Chunk перекрывает
+        # одноимённую колонку CSV — так же, как "collection" ниже, — чтобы
+        # оно совпадало с тем, из чего построен id (_chunk_id).
         docs = [
-            Document(page_content=c.text, metadata={**c.metadata, "collection": self.collection_name})
+            Document(
+                page_content=c.text,
+                metadata={**c.metadata, "chunk_index": c.chunk_index, "collection": self.collection_name},
+            )
             for c in chunks
         ]
 
@@ -190,29 +253,68 @@ class ChromaVectorStore:
             if on_progress is not None:
                 on_progress(end, total)
 
-    async def search(self, query: str, k: int) -> list[Chunk]:
-        results = self._store.similarity_search(query, k=k)
-        return [
-            Chunk(
-                text=doc.page_content,
-                source=doc.metadata.get("source", ""),
-                page=doc.metadata.get("page"),
-                chunk_index=doc.metadata.get("chunk_index", 0),
-                metadata=doc.metadata,
+    async def search(
+        self,
+        query: str,
+        k: int,
+        *,
+        where: dict | None = None,
+        min_score: float | None = None,
+    ) -> list[Chunk]:
+        """Ищет k ближайших чанков; результат отсортирован от более близкого
+        к менее близкому, у каждого чанка заполнен score.
+
+        where — фильтр по метаданным в синтаксисе Chroma, применяется ДО
+        отбора k ближайших (то есть вернётся k лучших среди подходящих, а не
+        подходящие среди k лучших): {"species": "dog"},
+        {"page": {"$gte": 10}}, {"$and": [{"a": 1}, {"b": 2}]}. Пустой
+        фильтр равен его отсутствию. Чанки без нужного ключа метаданных под
+        фильтр не попадают.
+
+        min_score — минимальная близость (0..1, см. Chunk.score): более
+        далёкие чанки отбрасываются ПОСЛЕ отбора k, поэтому результат может
+        быть короче k или пустым — пустой список и есть честное «в источниках
+        не нашёл». Для коллекций с метрикой l2 и ip оценка считается в
+        предположении нормированных эмбеддингов.
+
+        Эмбеддинг запроса и обращение к Chroma — синхронные и CPU/IO-тяжёлые
+        вызовы, поэтому выполняются в отдельном потоке (asyncio.to_thread):
+        пока один пользователь ждёт ответ, цикл событий бота продолжает
+        обслуживать остальных, а search_across() реально ищет по коллекциям
+        параллельно.
+
+        Если задан search_timeout и поиск не уложился, поднимается
+        TimeoutError. Ограничение: asyncio не умеет прерывать уже запущенный
+        поток, поэтому сам поиск в нём дорабатывает до конца в фоне (результат
+        отбрасывается) и до тех пор занимает поток из пула по умолчанию.
+        """
+        search = asyncio.to_thread(self._search_sync, query, k, where, min_score)
+        if self.search_timeout is None:
+            return await search
+        return await asyncio.wait_for(search, timeout=self.search_timeout)
+
+    def _search_sync(
+        self, query: str, k: int, where: dict | None, min_score: float | None
+    ) -> list[Chunk]:
+        pairs = self._store.similarity_search_with_score(query, k=k, filter=where or None)
+        chunks = []
+        for doc, distance in pairs:
+            score = _distance_to_score(float(distance), self.distance_metric)
+            if min_score is not None and score < min_score:
+                continue
+            chunks.append(
+                Chunk(
+                    text=doc.page_content,
+                    source=doc.metadata.get("source", ""),
+                    page=doc.metadata.get("page"),
+                    chunk_index=doc.metadata.get("chunk_index", 0),
+                    metadata=doc.metadata,
+                    score=round(score, 4),
+                )
             )
-            for doc in results
-        ]
+        return chunks
 
     # Поиск сразу по нескольким коллекциям — это не метод одного store
     # (у одного ChromaVectorStore всегда ровно одна коллекция, см. ingest()
     # выше), а отдельная функция над несколькими уже созданными store:
     # см. botkit.rag.multi_search.search_across().
-
-
-def format_citation(chunk: Chunk) -> str:
-    parts = [f"Source: {chunk.source}"]
-    if chunk.page is not None:
-        parts.append(f"page: {chunk.page}")
-    if "chapter" in chunk.metadata:
-        parts.append(f"chapter: {chunk.metadata['chapter']}")
-    return ", ".join(parts)

@@ -22,6 +22,11 @@ class Chunk:
     page: int | None
     chunk_index: int
     metadata: dict
+    score: float | None = None
+    """Близость к запросу, 0..1 (1 — совпадение, 0 — ничего общего); равна
+    косинусной близости, обрезанной снизу нулём. Заполняется поиском; у
+    чанка, который ещё не искали (например, только что извлечён при ingest),
+    None."""
 
 
 @dataclass
@@ -41,7 +46,19 @@ class VectorStore(Protocol):
     ) -> IngestReport:
         ...
 
-    async def search(self, query: str, k: int) -> list[Chunk]:
+    async def search(
+        self,
+        query: str,
+        k: int,
+        *,
+        where: dict | None = None,
+        min_score: float | None = None,
+    ) -> list[Chunk]:
+        """where — фильтр по метаданным чанков (синтаксис Chroma: {"species":
+        "dog"}, {"page": {"$gte": 10}}, {"$and": [...]}); min_score —
+        минимальная близость 0..1: более далёкие чанки отбрасываются, поэтому
+        результат может быть короче k или пустым. Чанки в результате несут
+        score и отсортированы от более близкого к менее близкому."""
         ...
 
 
@@ -53,6 +70,9 @@ class VectorStore(Protocol):
 #       stores: dict[str, VectorStore],
 #       query: str,
 #       collection_k: dict[str, int],
+#       *,
+#       where: dict | None = None,
+#       min_score: float | None = None,
 #   ) -> dict[str, list[Chunk]]: ...
 #
 # collection_k задаёт одновременно набор коллекций для поиска (её ключи)
@@ -60,5 +80,15 @@ class VectorStore(Protocol):
 
 
 def format_citation(chunk: Chunk) -> str:
-    """Единый формат 'Source: ... page: ...'."""
-    ...
+    """Единый формат 'Source: ..., page: ..., chapter: ...'.
+
+    page и chapter добавляются, только если они есть у чанка. Функция
+    живёт здесь, а не в chroma_store, чтобы её можно было использовать без
+    установленной ChromaDB; из botkit.rag.chroma_store она по-прежнему
+    импортируется."""
+    parts = [f"Source: {chunk.source}"]
+    if chunk.page is not None:
+        parts.append(f"page: {chunk.page}")
+    if "chapter" in chunk.metadata:
+        parts.append(f"chapter: {chunk.metadata['chapter']}")
+    return ", ".join(parts)
