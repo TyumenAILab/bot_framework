@@ -115,9 +115,13 @@ class VKAdapter(BaseAdapter):
         *,
         bot: Any = None,
         download_client: httpx.AsyncClient | None = None,
+        group_id: int | None = None,
         **kwargs: Any,
     ):
+        """group_id — сообщество бота; без него VK не показывает «печатает».
+        Если не задан, определяется по токену при первом индикаторе."""
         super().__init__(**kwargs)
+        self.group_id = group_id
         from vkbottle import Bot
 
         self.native = bot or Bot(token=token)
@@ -174,8 +178,17 @@ class VKAdapter(BaseAdapter):
         result = await self.call_api("messages.send", peer_id=int(chat_id), message=text, **options)
         return str(result)
 
+    async def _group_id(self) -> int:
+        if self.group_id is None:
+            # С токеном сообщества метод без параметров возвращает само это сообщество.
+            self.group_id = (await self.call_api("groups.getById"))["groups"][0]["id"]
+        return self.group_id
+
     async def _type(self, chat_id: str) -> None:
-        await self.call_api("messages.setActivity", peer_id=int(chat_id), type="typing")
+        group_id = await self._group_id()
+        # Проверено в клиенте VK: индикатор появляется после отметки «прочитано» и с group_id.
+        await self.call_api("messages.markAsRead", peer_id=int(chat_id))
+        await self.call_api("messages.setActivity", peer_id=int(chat_id), type="typing", group_id=group_id)
 
     async def _upload_voice(self, data: bytes, *, peer_id: int, filename: str) -> str:
         """getMessagesUploadServer → POST the file → docs.save; returns the attachment string.

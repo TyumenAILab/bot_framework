@@ -2,7 +2,7 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import httpx
 import pytest
@@ -378,6 +378,24 @@ async def test_shutdown_cancels_handlers():
     await entered.wait()
     await adapter.aclose()
     assert task.cancelled()
+
+
+@pytest.mark.parametrize("group_id", [None, 7], ids=["from-token", "explicit"])
+async def test_vk_typing_passes_group_id(group_id):
+    adapter = VKAdapter(bot=VKBot(api=API("test-token")), group_id=group_id)
+    adapter.call_api = AsyncMock(
+        side_effect=lambda method, **_: {"groups": [{"id": 7}]} if method == "groups.getById" else 1
+    )
+
+    await adapter._type("42")
+    await adapter._type("42")
+
+    typing = [
+        call("messages.markAsRead", peer_id=42),
+        call("messages.setActivity", peer_id=42, type="typing", group_id=7),
+    ]
+    lookup = [] if group_id else [call("groups.getById")]  # один раз, дальше из кеша
+    assert adapter.call_api.await_args_list == lookup + typing + typing
 
 
 async def test_vk_random_id_cannot_deduplicate_different_chunks():
